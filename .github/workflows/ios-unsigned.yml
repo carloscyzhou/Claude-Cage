@@ -1,0 +1,53 @@
+name: Build Cage unsigned iOS IPA
+on:
+  push:
+    paths:
+      - '.github/workflows/ios-unsigned.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: mobile/bindings/go.mod
+          cache-dependency-path: mobile/bindings/go.sum
+      - name: Build iPhone app without signing
+        run: |
+          npm ci --prefix ui
+          bash mobile/build.sh ios
+      - name: Package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="mobile/.build/ios/products/Debug-iphoneos/CageMobile.app"
+          test -d "$APP" || { find mobile/.build/ios/products -name '*.app'; exit 1; }
+          mkdir -p dist/Payload
+          ditto "$APP" dist/Payload/CageMobile.app
+          if codesign -dv dist/Payload/CageMobile.app >/dev/null 2>&1; then
+            echo "App unexpectedly signed" >&2
+            exit 1
+          fi
+          (cd dist && zip -qry Cage-iOS-unsigned.ipa Payload)
+          (cd dist && shasum -a 256 Cage-iOS-unsigned.ipa > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Cage-iOS-unsigned
+          path: |
+            dist/Cage-iOS-unsigned.ipa
+            dist/SHA256SUMS
+          retention-days: 30
+          if-no-files-found: error
