@@ -14,10 +14,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
-	"github.com/sylvinus/agent-vm/internal/hostproxy"
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 // hostPluginView is one plugin as the plugin page shows it.
@@ -65,13 +65,27 @@ type hostContributesView struct {
 	Views       []hostViewView   `json:"views"`
 	URIHandlers []hostSchemeView `json:"uri_handlers"`
 	MCPServers  []hostServerView `json:"mcp_servers"`
+	DesktopApps []hostAppView    `json:"desktop_apps"`
+}
+
+// hostAppView is a desktop application the plugin installs in the
+// environment.
+type hostAppView struct {
+	ID      string   `json:"id"`
+	Title   string   `json:"title"`
+	Icon    bool     `json:"icon"`
+	Source  string   `json:"source"`
+	Schemes []string `json:"schemes"`
 }
 
 type hostViewView struct {
-	ID       string   `json:"id"`
-	Title    string   `json:"title"`
-	Icon     bool     `json:"icon"`
-	OpenURLs []string `json:"open_urls"`
+	ID           string   `json:"id"`
+	Title        string   `json:"title"`
+	Icon         bool     `json:"icon"`
+	OpenURLs     []string `json:"open_urls"`
+	Presentation string   `json:"presentation,omitempty"`
+	Width        int      `json:"width,omitempty"`
+	Height       int      `json:"height,omitempty"`
 	// URL is where the page is loaded from. Empty when the plugin cannot be
 	// used as it is.
 	URL string `json:"url,omitempty"`
@@ -89,19 +103,34 @@ func hostContributes(c *hostbridge.Contributes) *hostContributesView {
 	if c == nil {
 		return nil
 	}
-	view := &hostContributesView{Views: []hostViewView{}, URIHandlers: []hostSchemeView{}, MCPServers: []hostServerView{}}
+	view := &hostContributesView{Views: []hostViewView{}, URIHandlers: []hostSchemeView{}, MCPServers: []hostServerView{}, DesktopApps: []hostAppView{}}
 	for _, page := range c.Views {
 		urls := page.OpenURLs
 		if urls == nil {
 			urls = []string{}
 		}
-		view.Views = append(view.Views, hostViewView{ID: page.ID, Title: page.Title, Icon: page.Icon != "", OpenURLs: urls})
+		view.Views = append(view.Views, hostViewView{
+			ID:           page.ID,
+			Title:        page.Title,
+			Icon:         page.Icon != "",
+			OpenURLs:     urls,
+			Presentation: page.Presentation,
+			Width:        page.Width,
+			Height:       page.Height,
+		})
 	}
 	for _, handler := range c.URIHandlers {
 		view.URIHandlers = append(view.URIHandlers, hostSchemeView{Scheme: handler.Scheme})
 	}
 	for _, server := range c.MCPServers {
 		view.MCPServers = append(view.MCPServers, hostServerView{ID: server.ID})
+	}
+	for _, app := range c.DesktopApps {
+		schemes := app.Schemes
+		if schemes == nil {
+			schemes = []string{}
+		}
+		view.DesktopApps = append(view.DesktopApps, hostAppView{ID: app.ID, Title: app.Title, Icon: app.Icon != "", Source: app.Source.Type, Schemes: schemes})
 	}
 	return view
 }
@@ -214,7 +243,7 @@ func (s *Server) hostToolsView() hostToolsView {
 			I18n:        hostbridge.LoadI18n(filepath.Join(view.Directory, entry.Name())),
 			Categories:  hostbridge.ShownCategories(manifest.Categories),
 			Permissions: manifest.Permissions, Kind: manifest.Kind, Contributes: hostContributes(manifest.Contributes),
-			Default: isDefault, DefaultUpdate: s.defaultPluginUpdateVersion(manifest.Name, manifest.Version),
+			Default: isDefault, DefaultUpdate: defaultPluginUpdateVersion(manifest.Name, manifest.Version),
 			Supported: manifest.Supported() && unavailable == "", Icon: manifest.Icon != "", Enabled: !slices.Contains(off, entry.Name())}
 		if manifest.Name == entry.Name() {
 			installedNames = append(installedNames, manifest.Name)
@@ -249,7 +278,7 @@ func (s *Server) hostToolsView() hostToolsView {
 	// The market is the one place plugins are offered: a copy shipped with
 	// the application would fall behind it and be installed in its place.
 	view.Catalog = []hostCatalogView{}
-	view.DismissedDefaults = s.dismissedDefaultPluginViews(installedNames)
+	view.DismissedDefaults = s.bundledPlugins().dismissedViews(installedNames)
 	return view
 }
 
@@ -338,7 +367,7 @@ func (s *Server) setHostPluginAlways(name, project string, always bool) error {
 		return errors.New("插件名称无效")
 	}
 	if !always {
-		if err := grants.revoke(hostGrantPlugin + name); err != nil {
+		if err := grants.revokePlugin(name); err != nil {
 			return err
 		}
 		s.closeHostTools()
@@ -461,12 +490,18 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Install != "" {
 		if err := s.installFromMarket(r.Context(), body.Install, body.Replace); err != nil {
+			if ready || !s.hostToolsView().Enabled {
+				s.ensureHostTools()
+			}
 			requestError(w, errors.New("插件安装失败："+err.Error()))
 			return
 		}
 	}
 	if body.RestoreDefault != "" {
-		if err := s.restoreDefaultPlugin(body.RestoreDefault, body.Replace); err != nil {
+		if err := s.bundledPlugins().restore(body.RestoreDefault, body.Replace); err != nil {
+			if ready || !s.hostToolsView().Enabled {
+				s.ensureHostTools()
+			}
 			requestError(w, errors.New("默认插件安装失败："+err.Error()))
 			return
 		}
@@ -475,14 +510,17 @@ func (s *Server) setHostTools(w http.ResponseWriter, r *http.Request) {
 		// Stop the plugin's program before its folder moves.
 		s.closeHostTools()
 		if err := s.removeHostPlugin(body.Remove); err != nil {
+			if ready || !s.hostToolsView().Enabled {
+				s.ensureHostTools()
+			}
 			requestError(w, err)
 			return
 		}
 		// A plugin installed again later starts turned on, and asks again.
 		_ = s.recordHostPluginOn(body.Remove, true)
-		_ = s.hostGrantStore().revoke(hostGrantPlugin + body.Remove)
+		_ = s.hostGrantStore().revokePlugin(body.Remove)
 		s.forgetPluginSettings(body.Remove)
-		s.markDefaultPluginDismissed(body.Remove, true)
+		s.bundledPlugins().markDismissed(body.Remove, true)
 	}
 	// New settings reach a program only when it starts again.
 	if body.Reload || body.Install != "" || body.RestoreDefault != "" || body.Plugin != "" && (body.On != nil || body.Settings != nil) {

@@ -8,9 +8,10 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/containerenv"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/docker/go-units"
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/containerenv"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -65,19 +66,30 @@ func (s *Server) resourceStatus(w http.ResponseWriter, r *http.Request) {
 		requestError(w, err)
 		return
 	}
-	memory, cpus, err := a.Limits()
+	running := s.vmRunning()
+	var availableBytes uint64
+	if !running {
+		availableBytes = host.WindowsAvailableMemory()
+	}
+	memory, cpus, err := a.Limits(availableBytes)
 	allocationError := ""
 	if err != nil {
 		allocationError = err.Error()
 		memory, cpus = a.MemoryGiB, a.CPUs
 	}
 	maxMemory, maxCPUs := cage.ResourceLimits()
-	running := s.vmRunning()
+	recommendedMemory := cage.AutomaticMemoryGiB(maxMemory, availableBytes)
 	maximum, configuredCPUs, configuredDiskBytes := s.configuredInstanceResources()
 	var observation *cage.ResourceStatus
 	status, err := cage.ReadResourceStatus(s.instanceDir())
 	if running && err == nil {
 		observation = &status
+		if a.Automatic && status.AutomaticAtStart {
+			// Compare against the budget chosen at startup. This VM already
+			// occupies that memory, so another host sample cannot size it.
+			memory = min(memory, int(status.Maximum>>30))
+			recommendedMemory = memory
+		}
 	}
 	var guestDiskUsed uint64
 	if observation != nil && observation.Guest != nil {
@@ -95,6 +107,10 @@ func (s *Server) resourceStatus(w http.ResponseWriter, r *http.Request) {
 		storageProbeDir = s.instanceDir()
 	}
 	minDiskGiB, maxDiskGiB := cage.DiskBounds(storageProbeDir, uint64(max(int64(0), configuredDiskBytes)), guestDiskUsed)
+	// The disk only grows; the range offered starts at its present size.
+	if current := int((max(int64(0), configuredDiskBytes) + (1 << 30) - 1) >> 30); current > 0 {
+		minDiskGiB = min(current, maxDiskGiB)
+	}
 	diskGiB, diskErr := a.DiskLimit(storageProbeDir, uint64(max(int64(0), configuredDiskBytes)), guestDiskUsed)
 	if diskErr != nil {
 		if allocationError == "" {
@@ -109,9 +125,9 @@ func (s *Server) resourceStatus(w http.ResponseWriter, r *http.Request) {
 		"max_memory_gib": maxMemory, "max_cpus": maxCPUs,
 		"min_disk_gib": minDiskGiB, "max_disk_gib": maxDiskGiB,
 		"resource_error":           allocationError,
-		"recommended_memory_bytes": uint64(cage.AutomaticMemoryGiB(maxMemory)) << 30, "recommended_cpus": maxCPUs,
-		"recommended_disk_bytes":   uint64(cage.DefaultDiskGiB) << 30,
-		"configured_memory_bytes":  maximum, "configured_cpus": configuredCPUs,
+		"recommended_memory_bytes": uint64(recommendedMemory) << 30, "recommended_cpus": maxCPUs,
+		"recommended_disk_bytes":  uint64(cage.DefaultDiskGiB) << 30,
+		"configured_memory_bytes": maximum, "configured_cpus": configuredCPUs,
 		"configured_disk_bytes":     configuredDiskBytes,
 		"host_disk_allocated_bytes": hostDiskAllocated,
 		"disk_change_pending":       diskChanged,
@@ -132,8 +148,14 @@ func (s *Server) applyResources(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if input.Allocation != nil {
-		if _, _, err := input.Allocation.Limits(); err != nil {
+		if _, _, err := input.Allocation.Limits(0); err != nil {
 			requestError(w, err)
+			return
+		}
+		// Limits lowers an older saved value to this host's ceiling; a
+		// value being saved now has to fit.
+		if _, maxCPUs := cage.ResourceLimits(); !input.Allocation.Automatic && input.Allocation.CPUs > maxCPUs {
+			requestError(w, fmt.Errorf("CPU 须为 1–%d 个逻辑核心", maxCPUs))
 			return
 		}
 		_, _, configuredDiskBytes := s.configuredInstanceResources()
@@ -146,6 +168,10 @@ func (s *Server) applyResources(w http.ResponseWriter, r *http.Request) {
 		storageProbeDir := filepath.Dir(s.configPath)
 		if st, statErr := os.Stat(s.instanceDir()); statErr == nil && st.IsDir() {
 			storageProbeDir = s.instanceDir()
+		}
+		if !input.Allocation.Automatic && input.Allocation.DiskGiB > 0 && int64(input.Allocation.DiskGiB)<<30 < configuredDiskBytes {
+			requestError(w, cage.DiskShrinkUnavailable)
+			return
 		}
 		if _, err := input.Allocation.DiskLimit(storageProbeDir, uint64(max(int64(0), configuredDiskBytes)), guestDiskUsed); err != nil {
 			requestError(w, err)
@@ -169,7 +195,7 @@ func (s *Server) applyResources(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if _, _, err := allocation.Limits(); err != nil {
+		if _, _, err := allocation.Limits(0); err != nil {
 			return err
 		}
 		_, _, configuredDiskBytes := s.configuredInstanceResources()
@@ -182,9 +208,6 @@ func (s *Server) applyResources(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		targetDiskBytes := int64(targetDiskGiB) << 30
-		if configuredDiskBytes > 0 && targetDiskBytes < configuredDiskBytes {
-			return s.shrinkEnvironmentDisk(targetDiskGiB)
-		}
 		if s.vmRunning() {
 			if err := s.stopEnvironment(); err != nil {
 				return err

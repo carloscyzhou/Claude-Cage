@@ -7,11 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 // defaultPluginsFile records which bundled default plugins were deployed,
@@ -46,9 +47,44 @@ type hostDefaultPluginView struct {
 	Supported   bool                                `json:"supported"`
 }
 
-func (s *Server) readDefaultPluginsLocked() map[string]defaultPluginRecord {
+// defaultPlugins deploys the plugins that ship with the application into a
+// profile and keeps the record of what it deployed, upgraded or was told to
+// leave out. It has a lock of its own and asks the rest of the workbench for
+// three things, each a function, so it can run on a folder with no Server.
+type defaultPlugins struct {
+	once sync.Once
+	// Serializes reading and writing the record file.
+	mu sync.Mutex
+	// Whether this workbench deploys plugins at all: a client of another
+	// computer's workbench does not.
+	deploys bool
+	// The record file.
+	file string
+	// The folder plugins are installed in.
+	dir string
+	// Moves an installed plugin aside before it is replaced, and says where.
+	setAside func(name string) (string, error)
+	// Stops the running plugins before one of them is replaced.
+	stopTools func()
+	// Records that the user has a plugin turned on.
+	recordOn func(name string, on bool) error
+}
+
+// bundledPlugins returns the Server's default plugins. Servers are also made
+// as plain values, so the service is set up on first use.
+func (s *Server) bundledPlugins() *defaultPlugins {
+	s.defaultPlugins.once.Do(func() {
+		d := &s.defaultPlugins
+		d.deploys = !s.clientOnly && s.profile != ""
+		d.file, d.dir = filepath.Join(s.profile, defaultPluginsFile), s.hostPluginDir()
+		d.setAside, d.stopTools, d.recordOn = s.setAsideHostPlugin, s.closeHostTools, s.recordHostPluginOn
+	})
+	return &s.defaultPlugins
+}
+
+func (d *defaultPlugins) readLocked() map[string]defaultPluginRecord {
 	records := map[string]defaultPluginRecord{}
-	raw, err := os.ReadFile(filepath.Join(s.profile, defaultPluginsFile))
+	raw, err := os.ReadFile(d.file)
 	if err != nil {
 		return records
 	}
@@ -59,8 +95,30 @@ func (s *Server) readDefaultPluginsLocked() map[string]defaultPluginRecord {
 	return records
 }
 
-func (s *Server) writeDefaultPluginsLocked(records map[string]defaultPluginRecord) error {
-	return writePrivate(filepath.Join(s.profile, defaultPluginsFile), defaultPluginsData{
+// defaultPluginsUnreadableLocked reports a record file that exists but cannot
+// be understood. Treating it as empty would reinstall plugins the user
+// removed and then write over what the file still holds.
+func (d *defaultPlugins) unreadableLocked() bool {
+	raw, err := os.ReadFile(d.file)
+	if err != nil {
+		return !os.IsNotExist(err)
+	}
+	var parsed defaultPluginsData
+	return json.Unmarshal(raw, &parsed) != nil
+}
+
+// defaultPluginDismissed reports a bundled plugin the user uninstalled.
+func (d *defaultPlugins) dismissed(name string) bool {
+	if _, ok := hostbridge.DefaultPluginByName(name); !ok {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.readLocked()[name].Dismissed
+}
+
+func (d *defaultPlugins) writeLocked(records map[string]defaultPluginRecord) error {
+	return writePrivate(d.file, defaultPluginsData{
 		Version: 1,
 		Plugins: records,
 	})
@@ -69,16 +127,20 @@ func (s *Server) writeDefaultPluginsLocked(records map[string]defaultPluginRecor
 // ensureDefaultPlugins deploys bundled default plugins that have not been
 // dismissed by the user, and seamlessly upgrades unmodified default plugins
 // when the application ships a newer version.
-func (s *Server) ensureDefaultPlugins() {
-	if s.clientOnly || s.profile == "" {
+func (d *defaultPlugins) ensure() {
+	if !d.deploys {
 		return
 	}
-	s.defaultPluginsMu.Lock()
-	defer s.defaultPluginsMu.Unlock()
+	d.mu.Lock()
+	defer d.mu.Unlock()
 
-	records := s.readDefaultPluginsLocked()
+	if d.unreadableLocked() {
+		diagnostics.Log("warn", "host-tools", "default-plugins.json cannot be read; bundled plugins are left as they are")
+		return
+	}
+	records := d.readLocked()
 	changed := false
-	dir := s.hostPluginDir()
+	dir := d.dir
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	for _, bundled := range hostbridge.DefaultPlugins() {
@@ -138,7 +200,7 @@ func (s *Server) ensureDefaultPlugins() {
 		if err != nil || currentDigest != rec.DeployedSHA256 {
 			continue
 		}
-		aside, err := s.setAsideHostPlugin(name)
+		aside, err := d.setAside(name)
 		if err != nil {
 			diagnostics.Log("warn", "host-tools", fmt.Sprintf("default plugin %s set-aside error=%v", name, err))
 			continue
@@ -159,31 +221,31 @@ func (s *Server) ensureDefaultPlugins() {
 	}
 
 	if changed {
-		if err := s.writeDefaultPluginsLocked(records); err != nil {
+		if err := d.writeLocked(records); err != nil {
 			diagnostics.Log("warn", "host-tools", fmt.Sprintf("write default-plugins.json error=%v", err))
 		}
 	}
 }
 
-func (s *Server) markDefaultPluginDismissed(name string, dismissed bool) {
+func (d *defaultPlugins) markDismissed(name string, dismissed bool) {
 	if _, ok := hostbridge.DefaultPluginByName(name); !ok {
 		return
 	}
-	s.defaultPluginsMu.Lock()
-	defer s.defaultPluginsMu.Unlock()
-	records := s.readDefaultPluginsLocked()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	records := d.readLocked()
 	rec := records[name]
 	rec.Dismissed = dismissed
 	rec.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	records[name] = rec
-	if err := s.writeDefaultPluginsLocked(records); err != nil {
+	if err := d.writeLocked(records); err != nil {
 		diagnostics.Log("warn", "host-tools", fmt.Sprintf("update default-plugins.json error=%v", err))
 	}
 }
 
 // restoreDefaultPlugin reinstalls (or updates, with replace=true) a bundled
 // default plugin and clears its dismissed flag.
-func (s *Server) restoreDefaultPlugin(name string, replace bool) error {
+func (d *defaultPlugins) restore(name string, replace bool) error {
 	bundled, ok := hostbridge.DefaultPluginByName(name)
 	if !ok {
 		return errors.New("没有找到这个默认插件")
@@ -195,15 +257,15 @@ func (s *Server) restoreDefaultPlugin(name string, replace bool) error {
 		return errors.New("需要更新 Cage 才能安装这个插件")
 	}
 
-	dir := s.hostPluginDir()
+	dir := d.dir
 	target := filepath.Join(dir, name)
 	aside := ""
 	if _, err := os.Lstat(target); err == nil {
 		if !replace {
 			return errors.New("这个插件已经安装")
 		}
-		s.closeHostTools()
-		if aside, err = s.setAsideHostPlugin(name); err != nil {
+		d.stopTools()
+		if aside, err = d.setAside(name); err != nil {
 			return err
 		}
 	}
@@ -216,24 +278,24 @@ func (s *Server) restoreDefaultPlugin(name string, replace bool) error {
 		return err
 	}
 
-	s.defaultPluginsMu.Lock()
-	records := s.readDefaultPluginsLocked()
+	d.mu.Lock()
+	records := d.readLocked()
 	records[name] = defaultPluginRecord{
 		InstalledVersion: bundled.Manifest.Version,
 		DeployedSHA256:   digest,
 		Dismissed:        false,
 		UpdatedAt:        time.Now().UTC().Format(time.RFC3339),
 	}
-	writeErr := s.writeDefaultPluginsLocked(records)
-	s.defaultPluginsMu.Unlock()
+	writeErr := d.writeLocked(records)
+	d.mu.Unlock()
 	if writeErr != nil {
 		diagnostics.Log("warn", "host-tools", fmt.Sprintf("write default-plugins.json error=%v", writeErr))
 	}
-	_ = s.recordHostPluginOn(name, true)
+	_ = d.recordOn(name, true)
 	return nil
 }
 
-func (s *Server) defaultPluginUpdateVersion(name, installedVersion string) string {
+func defaultPluginUpdateVersion(name, installedVersion string) string {
 	bundled, ok := hostbridge.DefaultPluginByName(name)
 	if !ok {
 		return ""
@@ -247,10 +309,10 @@ func (s *Server) defaultPluginUpdateVersion(name, installedVersion string) strin
 	return ""
 }
 
-func (s *Server) dismissedDefaultPluginViews(installedNames []string) []hostDefaultPluginView {
-	s.defaultPluginsMu.Lock()
-	records := s.readDefaultPluginsLocked()
-	s.defaultPluginsMu.Unlock()
+func (d *defaultPlugins) dismissedViews(installedNames []string) []hostDefaultPluginView {
+	d.mu.Lock()
+	records := d.readLocked()
+	d.mu.Unlock()
 
 	var out []hostDefaultPluginView
 	for _, bundled := range hostbridge.DefaultPlugins() {

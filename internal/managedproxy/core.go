@@ -20,8 +20,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
 )
 
 // Preserve causes for errors.Is/As without exposing private socket paths,
@@ -72,7 +72,16 @@ func CorePath() (string, error) {
 			return filepath.Clean(p), nil
 		}
 	}
-	return "", errors.New("Cage 随附代理核心缺失，请重新安装完整应用；开发构建请运行 scripts/fetch-proxy-core.sh")
+	return "", missingCoreError(name, runtime.GOOS)
+}
+
+// missingCoreError names where CorePath looks, without the host path.
+func missingCoreError(name, goos string) error {
+	build := "源码构建请运行 make cage-core"
+	if goos == "windows" {
+		build = "源码构建请运行 scripts/build-windows.ps1"
+	}
+	return fmt.Errorf("Cage 随附代理核心缺失：%s 应与 cage 可执行文件位于同一目录，或位于其上级目录的 proxy-core 中；请重新安装完整应用，%s", name, build)
 }
 func Validate(ctx context.Context, profile string, s Store) error {
 	core, err := CorePath()
@@ -114,8 +123,12 @@ func Validate(ctx context.Context, profile string, s Store) error {
 	return nil
 }
 func API(ctx context.Context, profile, method, path string, body any, reply any) error {
+	return apiOnSocket(ctx, Socket(profile), method, path, body, reply)
+}
+
+func apiOnSocket(ctx context.Context, socketPath, method, path string, body any, reply any) error {
 	tr := &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", Socket(profile))
+		return (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "unix", socketPath)
 	}}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
@@ -175,6 +188,13 @@ func DelayError(err error) error {
 	}
 }
 
+// DelayTimedOut reports whether a raw /proxies/{id}/delay error is the core's
+// timeout reply, which another target may still answer.
+func DelayTimedOut(err error) bool {
+	var core *coreError
+	return errors.As(err, &core) && (core.status == http.StatusGatewayTimeout || core.status == http.StatusRequestTimeout)
+}
+
 func Running(ctx context.Context, profile string, s Store) bool {
 	return RunningStage(ctx, profile, s) == ""
 }
@@ -210,6 +230,14 @@ func checkRunning(ctx context.Context, profile string, s Store) error {
 	if _, err := s.Route(); err != nil {
 		return err
 	}
+	bound, err := BoundInterface(filepath.Join(Dir(profile), "config.yaml"))
+	if err != nil || bound == "" {
+		return &coreError{stage: "readiness.bound-interface", err: err}
+	}
+	return checkRunningSocket(ctx, Socket(profile), bound, s)
+}
+
+func checkRunningSocket(ctx context.Context, socketPath, bound string, s Store) error {
 	var cfg struct {
 		Port         int    `json:"mixed-port"`
 		Interface    string `json:"interface-name"`
@@ -218,11 +246,7 @@ func checkRunning(ctx context.Context, profile string, s Store) error {
 	var group struct {
 		Now string `json:"now"`
 	}
-	bound, err := BoundInterface(filepath.Join(Dir(profile), "config.yaml"))
-	if err != nil || bound == "" {
-		return &coreError{stage: "readiness.bound-interface", err: err}
-	}
-	if err := API(ctx, profile, "GET", "/configs", nil, &cfg); err != nil {
+	if err := apiOnSocket(ctx, socketPath, "GET", "/configs", nil, &cfg); err != nil {
 		return &coreError{stage: "readiness.configs", err: err}
 	}
 	if cfg.Port != s.Port {
@@ -234,11 +258,32 @@ func checkRunning(ctx context.Context, profile string, s Store) error {
 	if !cfg.UnifiedDelay {
 		return &coreError{stage: "readiness.unified-delay"}
 	}
-	if err := API(ctx, profile, "GET", "/proxies/"+Group, nil, &group); err != nil {
+	if err := apiOnSocket(ctx, socketPath, "GET", "/proxies/"+Group, nil, &group); err != nil {
 		return &coreError{stage: "readiness.group", err: err}
 	}
 	if group.Now != s.Selected {
 		return &coreError{stage: "readiness.selection"}
+	}
+	if s.HasRelayGroups() {
+		hops, err := s.ResolveRoute()
+		if err != nil {
+			return err
+		}
+		for _, hop := range hops {
+			if hop.Relay == nil {
+				continue
+			}
+			var relayGroup struct {
+				Type string   `json:"type"`
+				All  []string `json:"all"`
+			}
+			if err := apiOnSocket(ctx, socketPath, "GET", "/proxies/"+hop.GroupName, nil, &relayGroup); err != nil {
+				return &coreError{stage: "readiness.relay-group", err: err}
+			}
+			if !relayGroupMatches(relayGroup.Type, relayGroup.All, hop) {
+				return &coreError{stage: "readiness.relay-group"}
+			}
+		}
 	}
 	return nil
 }

@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
 )
 
 func TestExitProbeTimeoutKeepsExistingLeaseWithoutRenewing(t *testing.T) {
@@ -226,6 +226,35 @@ func TestNetworkRecoveryHonorsInterveningChanges(t *testing.T) {
 			}
 			if s.recovery.RunID != "" {
 				t.Fatal("stale recovery retained")
+			}
+		})
+	}
+}
+
+func TestObsoleteNetworkRecoveryLeavesNewerRetryScheduled(t *testing.T) {
+	for _, change := range []string{"reclosed", "resumed"} {
+		t.Run(change, func(t *testing.T) {
+			s, gate := failedMonitoringServer(t)
+			expected := s.recovery
+			switch change {
+			case "reclosed":
+				gate.Close("运行监测未能续期")
+			case "resumed":
+				s.mu.Lock()
+				s.safety.pauseVersion++
+				s.mu.Unlock()
+			}
+			s.scheduleNetworkRecovery(gate.Status())
+			newer := s.recovery
+			if newer.RunID == "" || newer == expected {
+				t.Fatal("newer retry was not scheduled", newer)
+			}
+			err := s.runNetworkRecovery(expected, func() error { t.Fatal("obsolete recovery ran"); return nil })
+			if !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			if s.recovery != newer {
+				t.Fatal("obsolete recovery dropped the newer retry", s.recovery)
 			}
 		})
 	}

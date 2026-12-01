@@ -10,6 +10,15 @@ case "$(uname -s)-$(uname -m)" in
   *) echo 'The supported release targets are Apple Silicon and Intel macOS 14+.' >&2; exit 1 ;;
 esac
 case "${1:-}" in ''|--from-notarized-app) ;; *) echo 'Usage: scripts/package-macos.sh [--from-notarized-app]' >&2; exit 2 ;; esac
+# A notarized App may have been built on another Mac and signed here by
+# scripts/resign-macos-app.sh; the package is named after the App itself.
+if [[ "${1:-}" == --from-notarized-app ]]; then
+  case "$(lipo -archs _output/Cage.app/Contents/MacOS/Cage)" in
+    arm64) arch=arm64; chip='Apple Silicon' ;;
+    x86_64) arch=amd64; chip='an Intel Mac with VT-x' ;;
+    *) echo 'The notarized App must be built for one supported architecture.' >&2; exit 1 ;;
+  esac
+fi
 : "${CAGE_SIGNING_IDENTITY:?Set CAGE_SIGNING_IDENTITY to your Developer ID Application identity.}"
 : "${CAGE_NOTARY_PROFILE:?Set CAGE_NOTARY_PROFILE to a notarytool keychain profile.}"
 notary_credentials=(--keychain-profile "$CAGE_NOTARY_PROFILE")
@@ -49,7 +58,7 @@ Cage — 本机隔离编码工作区
 3. 添加自己的 Clash/Mihomo YAML 订阅或配置并选择节点，创建和启动环境。首次需下载系统镜像和工具，请保持网络连接。
 4. 打开项目或新建终端，输入 claude，并在 Cage 浏览器内登录自己的 Claude 账户。
 
-需要 $chip_zh、macOS 14 或更新版本。无需安装 Go、Node.js 或 Clash。
+需要 ${chip_zh}、macOS 14 或更新版本。无需安装 Go、Node.js 或 Clash。
 代理服务与 Claude 账户需自行准备。具体版本与发布状态以发行说明为准。
 共享项目中的文件修改会直接写回 Mac；请备份重要项目。
 升级前请退出 Cage 并停止环境，再替换应用程序；配置与项目文件会保留。
@@ -76,7 +85,7 @@ xcrun stapler validate "$release/$artifact"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$release/$artifact"
 
 # Distribute the corresponding unmodified Mihomo source beside its executable.
-core_version="$(sed -n 's/^version=//p' scripts/fetch-proxy-core.sh)"
+core_version="$(node scripts/proxy-core.mjs get version)"
 core_source="mihomo-$core_version-source.tar.gz"
 curl --fail --location --retry 2 --connect-timeout 15 --max-time 180 \
   "https://github.com/MetaCubeX/mihomo/archive/refs/tags/$core_version.tar.gz" \

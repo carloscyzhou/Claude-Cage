@@ -11,8 +11,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/sylvinus/agent-vm/internal/desktop"
-	"github.com/sylvinus/agent-vm/internal/remotehost"
+	"github.com/Lee-xeo/Claude-Cage/internal/desktop"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
 )
 
 const connectionHeader = "X-Cage-Connection"
@@ -57,6 +57,7 @@ func (g *remoteGateway) setRemote(remote bool) {
 
 type ClientContext struct {
 	DesktopGateway  bool                       `json:"desktop_gateway,omitempty"`
+	WindowOnly      bool                       `json:"window_only,omitempty"`
 	Candidate       *desktopCandidate          `json:"candidate,omitempty"`
 	ClientOnly      bool                       `json:"client_only"`
 	Mode            string                     `json:"mode"`

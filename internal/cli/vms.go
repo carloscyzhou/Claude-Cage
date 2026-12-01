@@ -10,9 +10,9 @@ import (
 
 	"github.com/docker/go-units"
 
-	"github.com/sylvinus/agent-vm/internal/paths"
-	"github.com/sylvinus/agent-vm/internal/vm"
-	"github.com/sylvinus/agent-vm/internal/vmname"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/vm"
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 )
 
 // target is the VM `stop` and `rm` act on: the current directory's, or one
@@ -88,9 +88,15 @@ func (e *app) stopVM(ctx context.Context, name string) bool {
 	if err != nil {
 		return false
 	}
-	_ = b.Stop(ctx, name)
+	stopErr := b.Stop(ctx, name)
 	inst, err := b.Get(ctx, name)
-	return err == nil && inst.Status == vm.Stopped
+	if err == nil && inst.Status == vm.Stopped {
+		return true
+	}
+	if stopErr != nil {
+		fmt.Fprintf(e.io.Stderr, "Error: %v\n", stopErr)
+	}
+	return false
 }
 
 func (e *app) rmCmd(ctx context.Context, args []string) int {

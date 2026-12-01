@@ -37,7 +37,7 @@ go list -deps ./cmd/cage-client > "$stage/dependencies.txt"
 if grep -Eq 'internal/limaembed|github.com/lima-vm/lima/v2|github.com/Code-Hex/vz' "$stage/dependencies.txt"; then
   echo 'The client unexpectedly depends on a virtual machine runtime; build stopped.' >&2; exit 1
 fi
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/sylvinus/agent-vm/internal/version.Version=$version" -o "$stage/cage" ./cmd/cage-client
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/Lee-xeo/Claude-Cage/internal/version.Version=$version" -o "$stage/cage" ./cmd/cage-client
 "$stage/cage" verify-web-assets
 mkdir -p "$stage/result"
 
@@ -71,6 +71,7 @@ if [[ "$platform" == macos ]]; then
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Cage only uses your microphone when an application inside the environment requests audio input.</string>
 <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>
 PLIST
@@ -78,8 +79,8 @@ PLIST
   # certificate, notarization, installer, or installed app is touched.
   macos_clear_bundle_attributes "$bundle"
   codesign --force --sign - "$bundle/Contents/Resources/cage"
-  codesign --force --sign - "$bundle/Contents/MacOS/Cage"
-  codesign --force --sign - "$bundle"
+  codesign --force --sign - --entitlements packaging/macos/cage-app.entitlements "$bundle/Contents/MacOS/Cage"
+  codesign --force --sign - --entitlements packaging/macos/cage-app.entitlements "$bundle"
   codesign --verify --deep --strict "$bundle"
   ditto -c -k --keepParent "$bundle" "$stage/result/Cage-Client-macos-$arch.zip"
 else

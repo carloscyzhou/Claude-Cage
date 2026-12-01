@@ -10,8 +10,8 @@ import (
 	"regexp"
 	"runtime"
 
-	"github.com/sylvinus/agent-vm/internal/host"
-	"github.com/sylvinus/agent-vm/internal/version"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 const remoteAPIProtocol = 1
@@ -72,6 +72,7 @@ func (s *Server) remoteManifest(w http.ResponseWriter, r *http.Request) {
 			"browser":              true,
 			"desktop":              true,
 			"audio":                true,
+			"audio_input":          true,
 		}})
 }
 

@@ -19,12 +19,13 @@ import (
 	"time"
 
 	"al.essio.dev/pkg/shellescape"
+	"github.com/Lee-xeo/Claude-Cage/internal/durable"
+	"github.com/Lee-xeo/Claude-Cage/internal/guestprofile"
 	"github.com/coreos/go-semver/semver"
 	"github.com/mattn/go-isatty"
 	"github.com/sirupsen/logrus"
-	"github.com/sylvinus/agent-vm/internal/durable"
-	"github.com/sylvinus/agent-vm/internal/guestprofile"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/vmname"
 	"github.com/lima-vm/lima/v2/pkg/driver/external/server"
 	"github.com/lima-vm/lima/v2/pkg/driverutil"
 	"github.com/lima-vm/lima/v2/pkg/guestidentity"
@@ -35,15 +36,14 @@ import (
 	"github.com/lima-vm/lima/v2/pkg/limatype/filenames"
 	"github.com/lima-vm/lima/v2/pkg/limayaml"
 	"github.com/lima-vm/lima/v2/pkg/networks/reconcile"
-	"github.com/lima-vm/lima/v2/pkg/osutil"
 	"github.com/lima-vm/lima/v2/pkg/sshutil"
 	"github.com/lima-vm/lima/v2/pkg/store"
 	"github.com/lima-vm/lima/v2/pkg/yqutil"
-	"github.com/sylvinus/agent-vm/internal/vmname"
 
-	"github.com/sylvinus/agent-vm/internal/cage"
-	"github.com/sylvinus/agent-vm/internal/limaembed"
-	"github.com/sylvinus/agent-vm/internal/paths"
+	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/host"
+	"github.com/Lee-xeo/Claude-Cage/internal/limaembed"
+	"github.com/Lee-xeo/Claude-Cage/internal/paths"
 )
 
 // Lima runs VMs with the Lima built into agent-vm, as limactl's commands
@@ -309,7 +309,7 @@ func exprs(s Settings) ([]string, error) {
 		// default 127.0.0.1 leaves the listeners on 0.0.0.0 forwarded.
 		// Last, after the VM's own rules, which win (Lima takes the first
 		// rule that matches); one made earlier is replaced, not repeated.
-		for _, ports := range [][2]int{ephemeralPorts, hostToolsPort} {
+		for _, ports := range append([][2]int{ephemeralPorts, hostToolsPort}, guestOnlyPorts...) {
 			e = append(e, fmt.Sprintf(`.portForwards = ((.portForwards // []) | map(select(((.guestPortRange // []) | join("-")) != "%d-%d"))) + [{"guestIP": "0.0.0.0", "guestIPMustBeZero": false, "guestPortRange": [%d, %d], "proto": "any", "ignore": true}]`, ports[0], ports[1], ports[0], ports[1]))
 		}
 	}
@@ -338,7 +338,33 @@ func exprs(s Settings) ([]string, error) {
 	return e, nil
 }
 
+// ValidateName reports whether Lima can create an instance with this name.
+func (l *Lima) ValidateName(name string) error {
+	if err := dirnames.ValidateInstName(name); err != nil {
+		if strings.Contains(err.Error(), "greater than maximum length") {
+			return fmt.Errorf("%w: %v", ErrNameTooLong, err)
+		}
+		return err
+	}
+	home, err := dirnames.LimaDir()
+	if err != nil {
+		return err
+	}
+	if stable := os.Getenv("CAGE_LOGICAL_LIMA_HOME"); stable == "" || filepath.Clean(home) != filepath.Clean(stable) {
+		if physical, physErr := cage.StoragePhysicalPath(home); physErr == nil {
+			home = physical
+		}
+	}
+	if err := cage.ValidateLimaSocketPath(filepath.Join(home, name)); err != nil {
+		return fmt.Errorf("%w: %w", ErrNameTooLong, err)
+	}
+	return nil
+}
+
 func (l *Lima) Create(ctx context.Context, name, template string, s Settings, log io.Writer) error {
+	if err := l.ValidateName(name); err != nil {
+		return err
+	}
 	if _, err := l.prepare(); err != nil {
 		return err
 	}
@@ -406,6 +432,15 @@ func (l *Lima) Create(ctx context.Context, name, template string, s Settings, lo
 			return err
 		}
 		_, err = instance.Create(ctx, name, tmpl.Bytes, false)
+		if err != nil {
+			// Lima's failed Create cleanup calls os.RemoveAll, which on Windows
+			// leaves behind 0o444 cloud-config.yaml/lima-version without lima.yaml.
+			if dir, dirErr := dirnames.InstanceDir(name); dirErr == nil {
+				if _, yamlErr := os.Lstat(filepath.Join(dir, filenames.LimaYAML)); errors.Is(yamlErr, os.ErrNotExist) {
+					_ = host.RemoveAllWritable(dir)
+				}
+			}
+		}
 		return err
 	})
 }
@@ -437,15 +472,8 @@ func (l *Lima) Clone(ctx context.Context, from, to string) error {
 	if err != nil {
 		return err
 	}
-	dir, err := dirnames.InstanceDir(to)
-	switch {
-	case err != nil && strings.Contains(err.Error(), "maximum length"):
-		return fmt.Errorf("%w: %v", ErrNameTooLong, err)
-	case err != nil:
+	if err := l.ValidateName(to); err != nil {
 		return err
-	}
-	if sock := filepath.Join(dir, filenames.LongestSock); len(sock) >= osutil.UnixPathMax {
-		return fmt.Errorf("%w: its sockets in %s would need %d characters, at most %d", ErrNameTooLong, filepath.Dir(dir), len(sock), osutil.UnixPathMax-1)
 	}
 	identity, err := guestidentity.New()
 	if err != nil {
@@ -503,32 +531,70 @@ func (l *Lima) RotateIdentity(ctx context.Context, name string, next *guestident
 		return nil, false, fmt.Errorf("cannot rotate identity of the running VM %s", name)
 	}
 	previous = inst.Config.GuestIdentity
-	path := filepath.Join(inst.Dir, filenames.LimaYAML)
-	old, err := os.ReadFile(path)
-	if err != nil {
-		return nil, false, err
-	}
 	encoded, err := json.Marshal(next)
 	if err != nil {
 		return nil, false, err
 	}
-	updated, err := yqutil.EvaluateExpression(ctx, ".guestIdentity = "+string(encoded), old)
-	if err != nil {
+	if err := editLimaConfig(ctx, inst, ".guestIdentity = "+string(encoded)); err != nil {
 		return nil, false, err
+	}
+	vzPath := filepath.Join(inst.Dir, filenames.VzIdentifier)
+	if err := os.Remove(vzPath); err == nil {
+		vzReset = true
+	} else if !os.IsNotExist(err) {
+		return previous, false, err
+	}
+	_ = os.Remove(filepath.Join(inst.Dir, filenames.CIDataISO))
+	return previous, vzReset, nil
+}
+
+// SetGuestHostname updates the boot metadata of an existing stopped instance.
+func (l *Lima) SetGuestHostname(ctx context.Context, name, hostname string) error {
+	inst, err := l.inspect(ctx, name)
+	if err != nil {
+		return err
+	}
+	if inst.Status != limatype.StatusStopped || inst.Config.GuestIdentity == nil {
+		return errors.New("the Lima instance must be stopped and have a guest identity")
+	}
+	next := *inst.Config.GuestIdentity
+	next.Hostname = hostname
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	if err := editLimaConfig(ctx, inst, ".guestIdentity.hostname = "+strconv.Quote(hostname)); err != nil {
+		return err
+	}
+	// The next start regenerates the cloud-init metadata from the updated YAML.
+	if err := os.Remove(filepath.Join(inst.Dir, filenames.CIDataISO)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func editLimaConfig(ctx context.Context, inst *limatype.Instance, expression string) error {
+	path := filepath.Join(inst.Dir, filenames.LimaYAML)
+	old, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	updated, err := yqutil.EvaluateExpression(ctx, expression, old)
+	if err != nil {
+		return err
 	}
 	cfg, err := limayaml.LoadWithWarnings(ctx, updated, path)
 	if err != nil {
-		return nil, false, err
+		return err
 	}
 	if err := driverutil.ResolveVMType(cfg); err != nil {
-		return nil, false, err
+		return err
 	}
 	if err := limayaml.Validate(cfg, false); err != nil {
-		return nil, false, err
+		return err
 	}
 	f, err := os.CreateTemp(inst.Dir, filenames.LimaYAML+".*.tmp")
 	if err != nil {
-		return nil, false, err
+		return err
 	}
 	tempPath := f.Name()
 	cleanup := true
@@ -539,27 +605,20 @@ func (l *Lima) RotateIdentity(ctx context.Context, name string, next *guestident
 	}()
 	if _, err = f.Write(updated); err != nil {
 		_ = f.Close()
-		return nil, false, err
+		return err
 	}
 	if err = f.Sync(); err != nil {
 		_ = f.Close()
-		return nil, false, err
+		return err
 	}
 	if err = f.Close(); err != nil {
-		return nil, false, err
+		return err
 	}
 	if err = os.Rename(tempPath, path); err != nil {
-		return nil, false, err
+		return err
 	}
 	cleanup = false
-	vzPath := filepath.Join(inst.Dir, filenames.VzIdentifier)
-	if err := os.Remove(vzPath); err == nil {
-		vzReset = true
-	} else if !os.IsNotExist(err) {
-		return previous, false, err
-	}
-	_ = os.Remove(filepath.Join(inst.Dir, filenames.CIDataISO))
-	return previous, vzReset, nil
+	return nil
 }
 
 // Edit applies s as `limactl edit` does: the same checks, and nothing is
@@ -736,7 +795,7 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 		if loadErr != nil {
 			return loadErr
 		}
-		settings.MemoryGiB, settings.CPUs, err = allocation.Limits()
+		settings.MemoryGiB, settings.CPUs, err = allocation.StartLimits()
 		if err != nil {
 			return err
 		}
@@ -768,6 +827,9 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 		if err := reconcile.Reconcile(ctx, name); err != nil {
 			return err
 		}
+		// Lima writes cloud-config.yaml with 0o444 (Windows DOS ReadOnly); make it
+		// writable before hostagent regenerates it on restart.
+		_ = host.MakeTreeWritable(filepath.Join(inst.Dir, filenames.CloudConfig))
 		started := time.Now()
 		progress := firstBoot(ctx)
 		if progress {
@@ -817,6 +879,9 @@ func (l *Lima) Delete(ctx context.Context, name string) error {
 				return err
 			}
 		}
+		// Clear read-only attributes (e.g. Windows 0o444 cloud-config.yaml/lima-version)
+		// before Lima's instance.Delete calls os.RemoveAll.
+		_ = host.MakeTreeWritable(inst.Dir)
 		return errors.Join(instance.Delete(ctx, inst, true), reconcile.Reconcile(ctx, ""))
 	})
 }

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 )
 
 func trustedPluginRequest(s *Server, method, target, body string) *http.Request {
@@ -25,7 +25,7 @@ func TestDefaultPluginsLifecycleUninstallAndRestore(t *testing.T) {
 	s := &Server{profile: t.TempDir(), token: randomToken(), origin: "http://localhost:19001"}
 
 	// First startup deploys bundled default plugins.
-	s.ensureDefaultPlugins()
+	s.bundledPlugins().ensure()
 	view := s.hostToolsView()
 	found := false
 	for _, p := range view.Plugins {
@@ -57,7 +57,7 @@ func TestDefaultPluginsLifecycleUninstallAndRestore(t *testing.T) {
 	}
 
 	// Subsequent ensureDefaultPlugins() (simulating app upgrade) MUST NOT force it back.
-	s.ensureDefaultPlugins()
+	s.bundledPlugins().ensure()
 	if _, err := os.Lstat(filepath.Join(s.hostPluginDir(), "cage-plugin")); !os.IsNotExist(err) {
 		t.Fatalf("dismissed default plugin was reinstalled on restart")
 	}
@@ -83,20 +83,20 @@ func TestDefaultPluginsLifecycleUninstallAndRestore(t *testing.T) {
 
 func TestDefaultPluginsPreserveLocalEditsAndAutoUpgradeUnmodified(t *testing.T) {
 	s := &Server{profile: t.TempDir(), token: randomToken(), origin: "http://localhost:19002"}
-	s.ensureDefaultPlugins()
+	s.bundledPlugins().ensure()
 
 	// Case 1: unmodified plugin with older tracked version auto-upgrades cleanly.
-	s.defaultPluginsMu.Lock()
-	recs := s.readDefaultPluginsLocked()
+	s.bundledPlugins().mu.Lock()
+	recs := s.bundledPlugins().readLocked()
 	rec := recs["cage-plugin"]
 	rec.InstalledVersion = "0.0.1"
 	recs["cage-plugin"] = rec
-	if err := s.writeDefaultPluginsLocked(recs); err != nil {
+	if err := s.bundledPlugins().writeLocked(recs); err != nil {
 		t.Fatal(err)
 	}
-	s.defaultPluginsMu.Unlock()
+	s.bundledPlugins().mu.Unlock()
 
-	s.ensureDefaultPlugins()
+	s.bundledPlugins().ensure()
 	if aside, _ := filepath.Glob(filepath.Join(s.profile, "plugins-removed", "cage-plugin-*", hostbridge.ManifestFile)); len(aside) != 1 {
 		t.Fatalf("expected auto-upgrade to preserve old copy in plugins-removed: %v", aside)
 	}
@@ -106,15 +106,15 @@ func TestDefaultPluginsPreserveLocalEditsAndAutoUpgradeUnmodified(t *testing.T) 
 	if err := os.WriteFile(customNote, []byte("my local tweak\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s.defaultPluginsMu.Lock()
-	recs = s.readDefaultPluginsLocked()
+	s.bundledPlugins().mu.Lock()
+	recs = s.bundledPlugins().readLocked()
 	rec = recs["cage-plugin"]
 	rec.InstalledVersion = "0.0.1"
 	recs["cage-plugin"] = rec
-	_ = s.writeDefaultPluginsLocked(recs)
-	s.defaultPluginsMu.Unlock()
+	_ = s.bundledPlugins().writeLocked(recs)
+	s.bundledPlugins().mu.Unlock()
 
-	s.ensureDefaultPlugins()
+	s.bundledPlugins().ensure()
 	if data, err := os.ReadFile(customNote); err != nil || string(data) != "my local tweak\n" {
 		t.Fatalf("expected local modification preserved, got %q err=%v", string(data), err)
 	}
@@ -129,7 +129,7 @@ func TestGuestMarketCatalogIsNeutralAndFolderIsSanitized(t *testing.T) {
 	}
 
 	s := &Server{profile: t.TempDir(), token: randomToken(), origin: "http://localhost:19004"}
-	s.ensureDefaultPlugins()
+	s.bundledPlugins().ensure()
 	s.hostMarket.entries = []hostbridge.MarketEntry{
 		{
 			Name:        "blender",
@@ -215,6 +215,25 @@ func writeTestSubmission(t *testing.T, storeRoot, name, target string, permissio
 	}
 }
 
+// reviewedDigest lists the drafts as the review page does and returns the
+// digest of the copy shown for id.
+func reviewedDigest(t *testing.T, s *Server, id string) string {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	s.getHostPluginDrafts(rec, httptest.NewRequest(http.MethodGet, "/api/host-tools/drafts", nil))
+	var list pluginDraftsListView
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	for _, draft := range list.Drafts {
+		if draft.ID == id {
+			return draft.Digest
+		}
+	}
+	t.Fatalf("draft %s is not listed", id)
+	return ""
+}
+
 func TestDraftReviewInstallRevokesAlwaysGrantAndProtectsBuiltIn(t *testing.T) {
 	store := t.TempDir()
 	s := &Server{
@@ -266,11 +285,32 @@ func TestDraftReviewInstallRevokesAlwaysGrantAndProtectsBuiltIn(t *testing.T) {
 		t.Fatalf("expected path traversal rejected, got 200")
 	}
 
-	// Install as host plugin first.
+	// Nothing installs without naming the copy that was reviewed.
 	rec = httptest.NewRecorder()
 	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"host"}`))
+	if rec.Code == http.StatusOK {
+		t.Fatal("expected install without a reviewed digest to fail")
+	}
+	// The environment rewrites its folder after the review, adding a file the
+	// user never saw. The reviewed copy is what gets installed.
+	digest := list.Drafts[0].Digest
+	if digest == "" || len(list.Drafts[0].Files) == 0 {
+		t.Fatalf("review must carry a digest and the real file list: %+v", list.Drafts[0])
+	}
+	writeTestSubmission(t, store, "my-helper", "local", []string{"network"}, "print('swapped')\n")
+	if err := os.WriteFile(filepath.Join(store, "my-helper", "files", "hidden.py"), []byte("print('hidden')\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"host","digest":"`+digest+`"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("install draft status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Lstat(filepath.Join(s.hostPluginDir(), "my-helper", "hidden.py")); !os.IsNotExist(err) {
+		t.Fatal("SECURITY VIOLATION: a file added after review was installed")
+	}
+	if data, _ := os.ReadFile(filepath.Join(s.hostPluginDir(), "my-helper", "server.py")); !strings.Contains(string(data), "print('v2')") {
+		t.Fatalf("installed program is not the reviewed one: %s", data)
 	}
 	installedManifest, err := hostbridge.LoadManifest(filepath.Join(s.hostPluginDir(), "my-helper"))
 	if err != nil {
@@ -298,14 +338,15 @@ func TestDraftReviewInstallRevokesAlwaysGrantAndProtectsBuiltIn(t *testing.T) {
 
 	// Replacing without replace=true must fail.
 	rec = httptest.NewRecorder()
-	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"host"}`))
+	digest = reviewedDigest(t, s, "my-helper")
+	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"host","digest":"`+digest+`"}`))
 	if rec.Code == http.StatusOK {
 		t.Fatal("expected overwrite without replace=true to fail")
 	}
 
 	// Replacing with replace=true succeeds, sets old copy aside, AND revokes the always-allow grant!
 	rec = httptest.NewRecorder()
-	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"host","replace":true}`))
+	s.installHostPluginDraft(rec, trustedPluginRequest(s, http.MethodPost, "/api/host-tools/drafts/install", `{"id":"my-helper","kind":"host","replace":true,"digest":"`+digest+`"}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("replace install failed: %d %s", rec.Code, rec.Body.String())
 	}
@@ -332,5 +373,80 @@ func TestDraftReviewInstallRevokesAlwaysGrantAndProtectsBuiltIn(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(store, "commands")); !os.IsNotExist(err) {
 		t.Fatalf("expected discarded draft removed")
+	}
+}
+
+// The default plugins are a service of their own: on two folders and three
+// functions it deploys, records, upgrades and restores with no Server.
+func TestDefaultPluginsStandWithoutAServer(t *testing.T) {
+	root := t.TempDir()
+	stopped, turnedOn := 0, map[string]bool{}
+	d := &defaultPlugins{
+		deploys: true,
+		file:    filepath.Join(root, defaultPluginsFile),
+		dir:     filepath.Join(root, "plugins"),
+		setAside: func(name string) (string, error) {
+			aside := filepath.Join(root, "removed", name)
+			if err := os.MkdirAll(filepath.Dir(aside), 0o700); err != nil {
+				return "", err
+			}
+			return aside, os.Rename(filepath.Join(root, "plugins", name), aside)
+		},
+		stopTools: func() { stopped++ },
+		recordOn:  func(name string, on bool) error { turnedOn[name] = on; return nil },
+	}
+	bundled := hostbridge.DefaultPlugins()
+	if len(bundled) == 0 {
+		t.Skip("this build bundles no default plugin")
+	}
+	name := bundled[0].Manifest.Name
+	if !bundled[0].Manifest.Supported() {
+		t.Skip("the first bundled plugin does not support this system")
+	}
+
+	d.ensure()
+	if _, err := os.Stat(filepath.Join(d.dir, name, hostbridge.ManifestFile)); err != nil {
+		t.Fatalf("not deployed: %v", err)
+	}
+	d.mu.Lock()
+	record := d.readLocked()[name]
+	d.mu.Unlock()
+	if record.InstalledVersion != bundled[0].Manifest.Version || record.DeployedSHA256 == "" || record.Dismissed {
+		t.Fatalf("record = %+v", record)
+	}
+
+	// A plugin the user removed stays removed, and is offered back.
+	if err := os.RemoveAll(filepath.Join(d.dir, name)); err != nil {
+		t.Fatal(err)
+	}
+	d.markDismissed(name, true)
+	d.ensure()
+	if _, err := os.Stat(filepath.Join(d.dir, name)); !os.IsNotExist(err) {
+		t.Fatalf("a dismissed plugin came back: %v", err)
+	}
+	if !d.dismissed(name) || len(d.dismissedViews(nil)) == 0 {
+		t.Fatal("the dismissed plugin is not offered for restoring")
+	}
+
+	// Restoring installs it again; replacing an installed one stops the
+	// running plugins first and keeps the old copy aside.
+	if err := d.restore(name, false); err != nil || d.dismissed(name) || !turnedOn[name] || stopped != 0 {
+		t.Fatalf("restore: err=%v dismissed=%v on=%v stopped=%d", err, d.dismissed(name), turnedOn[name], stopped)
+	}
+	if err := d.restore(name, false); err == nil {
+		t.Fatal("an installed plugin was installed again without asking to replace it")
+	}
+	if err := d.restore(name, true); err != nil || stopped != 1 {
+		t.Fatalf("replace: err=%v stopped=%d", err, stopped)
+	}
+	if _, err := os.Stat(filepath.Join(root, "removed", name, hostbridge.ManifestFile)); err != nil {
+		t.Fatalf("the replaced copy was not kept: %v", err)
+	}
+
+	// A workbench that deploys nothing leaves the folder alone.
+	idle := &defaultPlugins{file: filepath.Join(t.TempDir(), defaultPluginsFile), dir: filepath.Join(t.TempDir(), "plugins")}
+	idle.ensure()
+	if _, err := os.Stat(idle.dir); !os.IsNotExist(err) {
+		t.Fatalf("a workbench that deploys nothing wrote plugins: %v", err)
 	}
 }

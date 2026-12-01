@@ -22,6 +22,7 @@ ln -s ../lib/claude-cage/cage-desktop "$stage/usr/bin/cage-desktop"
 install -m 644 packaging/linux/io.github.lee_xeo.Cage.desktop "$stage/usr/share/applications/"
 install -m 644 logo.png "$stage/usr/share/icons/hicolor/512x512/apps/io.github.lee_xeo.Cage.png"
 install -m 644 docs/linux.md "$stage/usr/share/doc/claude-cage/README.md"
+install -m 755 packaging/linux/install-update "$stage/usr/lib/claude-cage/install-update"
 install -m 755 packaging/linux/preinst "$stage/DEBIAN/preinst"
 install -m 755 packaging/linux/preinst "$stage/DEBIAN/prerm"
 # dpkg-shlibdeps derives glibc/GTK dependencies from the build distribution.
@@ -50,6 +51,7 @@ EOF
 chmod -R u+rwX,go+rX,go-w "$stage"
 deb="$output/Cage-$version-linux-amd64.deb"
 dpkg-deb --root-owner-group --build "$stage" "$deb"
-cp _output/linux-deps/mihomo-v1.19.33-source.tar.gz "$output/"
-(cd "$output" && sha256sum "$(basename "$deb")" mihomo-v1.19.33-source.tar.gz > SHA256SUMS)
+core_source="mihomo-$(node scripts/proxy-core.mjs get version)-source.tar.gz"
+cp "_output/linux-deps/$core_source" "$output/"
+(cd "$output" && sha256sum "$(basename "$deb")" "$core_source" > SHA256SUMS)
 printf 'Packaged: %s\n' "$deb"

@@ -9,13 +9,14 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"time"
 
-	"github.com/sylvinus/agent-vm/internal/diagnostics"
-	"github.com/sylvinus/agent-vm/internal/remotehost"
+	"github.com/Lee-xeo/Claude-Cage/internal/diagnostics"
+	"github.com/Lee-xeo/Claude-Cage/internal/remotehost"
 )
 
 const AgentProtocol = 1
@@ -52,7 +53,7 @@ func AgentOperations() []AgentOperation {
 	post := func(name, description, path string, schema map[string]any) {
 		add(name, description, "POST", path, schema)
 	}
-	get("status", "Environment readiness, network checks and current job", "/api/status")
+	get("status", "Environment readiness, network checks and current job; while the account is locked returns only readiness and job progress with account_locked=true", "/api/status")
 	get("account.status", "Account presence and lock state; no credentials", "/api/account")
 	post("account.create", "Create an account only on an empty profile; user chooses the password. Returns a recovery_key once; deliver it privately to the user for secure storage", "/api/account/create", object(map[string]string{"username": "string", "password": "string", "confirm_password": "string", "avatar": "string"}))
 	post("account.unlock", "Unlock using a user-provided password via private input", "/api/account/unlock", object(map[string]string{"password": "string"}))
@@ -64,8 +65,10 @@ func AgentOperations() []AgentOperation {
 	post("settings.restore", "Restore the saved previous settings and restart the environment; inspect status and obtain permission to interrupt work first", "/api/restore", object(nil))
 	get("proxy.status", "List source and node IDs without subscription URLs or node secrets", "/api/proxy")
 	proxy := from(proxyInput{})
+	// The operation name already selects the action.
+	delete(proxy["properties"].(map[string]any), "action")
 	for _, action := range []string{"import", "refresh", "edit", "edit-node", "delete", "select", "route", "restart", "stop"} {
-		post("proxy."+action, "Proxy operation; import creates a source, refresh updates an existing source (a local source needs new content and keeps node IDs by name), edit-node changes server/server_port of a local node only. Read state before retrying. select/route applies the route", "/api/proxy/"+action, proxy)
+		post("proxy."+action, "Proxy operation; import creates a source from name plus content (the whole Clash/Mihomo YAML or share links) or url (HTTPS subscription), refresh updates an existing source (a local source needs new content and keeps node IDs by name), edit-node changes server/server_port of a local node only. Read state before retrying. select/route applies the route", "/api/proxy/"+action, proxy)
 	}
 	get("guest.options", "Whether the environment is new, and any installation an earlier version left unfinished", "/api/environment/guest-systems")
 	get("initialization.status", "Read initial setup state; desktop_active indicates desktop first-run onboarding is active", "/api/environment/initialization")
@@ -100,7 +103,9 @@ func AgentOperations() []AgentOperation {
 	get("appearance.get", "Read complete appearance and saved themes", "/api/appearance")
 	post("appearance.set", "Save complete appearance using the workbench validator", "/api/appearance", from(Appearance{}))
 	get("appearance.codex", "Read the same local Codex appearance import as the UI", "/api/appearance/codex")
+	post("appearance.guest-theme", "Record and sync the resolved light or dark appearance variant to the guest environment when guest theme sync is enabled", "/api/appearance/guest-theme", object(map[string]string{"variant": "string"}))
 	post("settings.probe", "Probe actual exit location for a complete settings draft", "/api/settings/probe", from(Settings{}))
+	post("settings.dns_check", "Test configured encrypted DNS endpoints through the selected proxy for a complete settings draft", "/api/settings/dns-check", from(Settings{}))
 	get("proxy.connections", "Inspect live proxy connections", "/api/proxy/connections")
 	get("proxy.logs", "Inspect proxy logs", "/api/proxy/logs")
 	post("proxy.delay", "Measure one node (node_id) or up to 300 nodes four at a time (node_ids); returns per-node results and the fastest working node as best without changing the selection", "/api/proxy/delay", object(map[string]string{"node_id": "string", "node_ids": "array"}))
@@ -111,9 +116,9 @@ func AgentOperations() []AgentOperation {
 	post("vault.change", "Save/delete/unblock; reveal requires the same account_password reauthentication as the UI", "/api/vault", object(map[string]string{"action": "string", "entry": "object", "id": "string", "origin": "string", "account_password": "string"}))
 	ops[len(ops)-1].InputSchema["properties"].(map[string]any)["entry"] = from(vaultEntry{})
 	post("vault.browser", "Use the browser vault's existing save/fill/block actions", "/api/vault/browser", from(vaultBrowserInput{}))
-	get("mobile.get", "Inspect phone pairing", "/api/mobile-pair")
-	post("mobile.pair", "Generate the same phone pairing invitation", "/api/mobile-pair", object(map[string]string{"admin": "string", "relay": "string"}))
-	add("mobile.remove", "Remove the same paired device", "DELETE", "/api/mobile-pair", object(nil))
+	get("mobile.get", "Inspect paired mobile devices", "/api/mobile-pair")
+	post("mobile.pair", "Generate a phone pairing invitation", "/api/mobile-pair", object(map[string]string{"admin": "string", "relay": "string"}))
+	add("mobile.remove", "Remove one paired device by id, or all paired devices when id is omitted", "DELETE", "/api/mobile-pair", object(map[string]string{"id": "string"}))
 	get("tailscale.get", "Read guest private-network state", "/api/tailscale")
 	for _, action := range []string{"install", "connect", "login", "disconnect", "logout", "control-server", "add-key", "remove-key"} {
 		schema := object(nil)
@@ -127,7 +132,7 @@ func AgentOperations() []AgentOperation {
 	get("browser.preferences.get", "Read the browser homepage", "/api/browser/preferences")
 	post("browser.preferences.set", "Apply and persist the browser homepage with the same rollback as the UI", "/api/browser/preferences", object(map[string]string{"browser_home_url": "string"}))
 	get("browser.tabs", "Read browser tabs and state", "/api/browser/tabs")
-	for _, action := range []string{"settings", "cookies", "extensions", "internal-page", "info", "new", "activate", "close", "navigate", "back", "forward", "reload", "editor", "editor-restart", "split"} {
+	for _, action := range []string{"settings", "cookies", "history", "extensions", "internal-page", "info", "new", "activate", "close", "navigate", "back", "forward", "reload", "editor", "editor-restart", "split"} {
 		post("browser."+action, "Use the browser's existing workbench action", "/api/browser/"+action, from(browserInput{}))
 	}
 	get("favorites.get", "Read bookmarks and folders", "/api/favorites")
@@ -176,8 +181,11 @@ func agentHTTPError(code int) *AgentError {
 	e := &AgentError{Code: "request_rejected", Message: "Cage rejected the operation. Check the input and run doctor.", NextAction: "doctor", HTTPStatus: code}
 	switch code {
 	case 401:
+		// service.start reuses a running controller, so it cannot renew a
+		// rejected session.
 		e.Code = "authentication_failed"
-		e.NextAction = "service.start"
+		e.Message = "The controller rejected this session. Reopen the workbench from the Cage app, then retry."
+		e.NextAction = "open_desktop"
 	case 423:
 		e.Code = "account_locked"
 		e.Message = "Unlock Cage before configuring the environment."
@@ -210,31 +218,43 @@ func agentHTTPError(code int) *AgentError {
 // or stops an existing controller as a side effect of an agent call.
 func AgentStartService(ctx context.Context, configPath string) error {
 	profile := filepath.Dir(configPath)
-	c, err := connectController(profile)
-	if err == nil {
-		defer c.close()
-		return agentCheckController(c, configPath)
-	}
-	if !errors.Is(err, errControllerUnavailable) || !controllerLockFree(profile) {
+	// A simultaneous start can hold the profile lock before publishing its
+	// control record. Reuse that controller once it is ready.
+	c, err := waitControllerReady(ctx, profile)
+	if errors.Is(err, errControllerUnavailable) {
+		c, err = startController(ctx, configPath)
+		if err != nil {
+			if ctx.Err() != nil {
+				return &AgentError{Code: "service_start_timeout", Message: "The controller has not become ready. It may still be starting.", NextAction: "doctor", Retryable: true}
+			}
+			return &AgentError{Code: "service_start_failed", Message: "Cage could not start its controller.", NextAction: "doctor"}
+		}
+	} else if err != nil {
 		return &AgentError{Code: "service_unavailable", Message: "The controller cannot be authenticated. Preserve its data and inspect diagnostics.", NextAction: "doctor"}
 	}
-	if err := startController(configPath); err != nil {
-		return &AgentError{Code: "service_start_failed", Message: "Cage could not start its controller.", NextAction: "doctor"}
+	defer c.close()
+	return agentCheckController(c, configPath)
+}
+
+// A native launcher can spell the same profile directory through a system
+// alias (such as /tmp on macOS). Keep the configuration filename pinned.
+func sameControllerConfig(a, b string) bool {
+	if a == "" || b == "" {
+		return false
 	}
-	timer := time.NewTicker(100 * time.Millisecond)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return &AgentError{Code: "service_start_timeout", Message: "The controller has not become ready. It may still be starting.", NextAction: "doctor", Retryable: true}
-		case <-timer.C:
-			c, err := connectController(profile)
-			if err == nil {
-				defer c.close()
-				return agentCheckController(c, configPath)
-			}
-		}
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if a == b {
+		return true
 	}
+	if filepath.Base(a) != filepath.Base(b) {
+		return false
+	}
+	left, err := os.Stat(filepath.Dir(a))
+	if err != nil {
+		return false
+	}
+	right, err := os.Stat(filepath.Dir(b))
+	return err == nil && os.SameFile(left, right)
 }
 
 func agentCheckController(c *controllerClient, configPath string) error {
@@ -242,7 +262,7 @@ func agentCheckController(c *controllerClient, configPath string) error {
 	if err != nil || !want.matches(c.launch.Controller) || c.launch.DesktopGateway || c.launch.ClientOnly {
 		return &AgentError{Code: "controller_mismatch", Message: "Use the CLI shipped with the running workload. No controller was replaced.", NextAction: "open_desktop"}
 	}
-	if filepath.Clean(c.launch.ConfigPath) != filepath.Clean(configPath) {
+	if !sameControllerConfig(c.launch.ConfigPath, configPath) {
 		return &AgentError{Code: "config_path_mismatch", Message: "This directory's controller uses a different configuration filename. Use its original absolute config path.", NextAction: "doctor"}
 	}
 	return nil
@@ -251,7 +271,7 @@ func agentCheckController(c *controllerClient, configPath string) error {
 func agentConnect(ctx context.Context, configPath string) (*controllerClient, error) {
 	c, err := connectController(filepath.Dir(configPath))
 	if err != nil {
-		return nil, &AgentError{Code: "service_unavailable", Message: "The local Cage controller is unavailable. Run service.start or doctor.", NextAction: "service.start"}
+		return nil, &AgentError{Code: "service_unavailable", Message: "The local Cage controller is unavailable. Run the top-level command cage agent service.start (not call), open the Cage app, or run doctor.", NextAction: "service.start"}
 	}
 	fail := func(err error) (*controllerClient, error) { c.close(); return nil, err }
 	if err := agentCheckController(c, configPath); err != nil {
@@ -309,6 +329,93 @@ func (s *Server) agentRoutes(mux routeRegistrar) {
 		jsonReply(w, job)
 	})
 	mux.HandleFunc("POST /api/agent/settings", s.agentSettings)
+}
+
+type lockedAgentStatus struct {
+	AccountLocked bool           `json:"account_locked"`
+	Ready         bool           `json:"ready"`
+	Running       bool           `json:"vm_running"`
+	NetworkOpen   bool           `json:"network_open"`
+	NetworkPaused bool           `json:"network_paused"`
+	Job           lockedAgentJob `json:"job"`
+}
+
+// This view is also used inside locked status responses. Only these fields may
+// cross the account lock. In particular Job.Message can contain app titles or paths.
+type lockedAgentJob struct {
+	AccountLocked bool                 `json:"account_locked"`
+	ID            string               `json:"id"`
+	Kind          string               `json:"kind"`
+	Initiator     string               `json:"initiator,omitempty"`
+	Running       bool                 `json:"running"`
+	Message       string               `json:"message"`
+	Error         string               `json:"error,omitempty"`
+	Canceled      bool                 `json:"canceled,omitempty"`
+	CanceledBy    string               `json:"canceled_by,omitempty"`
+	SupersededBy  string               `json:"superseded_by,omitempty"`
+	SetupProgress *lockedSetupProgress `json:"setup_progress,omitempty"`
+}
+
+type lockedSetupProgress struct {
+	Phase    string `json:"phase"`
+	Received *int64 `json:"received,omitempty"`
+	Total    int64  `json:"total,omitempty"`
+}
+
+// lockedAgentRead lets an agent keep following its job and the environment's
+// readiness after the shared account was locked mid-job, for example when the
+// desktop window quit. Other requests, including the workbench's own polling,
+// keep receiving 423 so the window still shows its lock screen.
+func (s *Server) lockedAgentRead(w http.ResponseWriter, r *http.Request) bool {
+	if r.Method != http.MethodGet || r.Header.Get(jobInitiatorHeader) != jobInitiatorAgent {
+		return false
+	}
+	if r.URL.Path == "/api/status" {
+		running := s.vmRunning()
+		job := lockedJob(s.jobs.snapshot())
+		s.mu.Lock()
+		view := lockedAgentStatus{AccountLocked: true, Ready: s.ready, Running: running, NetworkOpen: s.networkOpenLocked(time.Now()), NetworkPaused: s.networkPaused, Job: job}
+		s.mu.Unlock()
+		jsonReply(w, view)
+		return true
+	}
+	id, ok := strings.CutPrefix(r.URL.Path, "/api/agent/jobs/")
+	if !ok || id == "" || strings.Contains(id, "/") {
+		return false
+	}
+	job, found := s.jobs.find(id)
+	if !found {
+		http.Error(w, "Original job no longer available", http.StatusGone)
+		return true
+	}
+	jsonReply(w, lockedJob(job))
+	return true
+}
+
+func lockedJob(job Job) lockedAgentJob {
+	view := lockedAgentJob{
+		AccountLocked: true, ID: job.ID, Kind: job.Kind, Initiator: job.Initiator,
+		Running: job.Running, Canceled: job.Canceled, CanceledBy: job.CanceledBy,
+		SupersededBy: job.SupersededBy,
+	}
+	switch {
+	case job.Running:
+		view.Message = "进行中"
+	case job.Canceled:
+		view.Message = "已取消"
+	case job.Error != "":
+		view.Message = "操作失败"
+		view.Error = "解锁 Cage 后可查看失败原因"
+	case job.ID != "":
+		view.Message = "已完成"
+	}
+	if p := job.SetupProgress; p != nil {
+		switch p.Phase {
+		case "image", "packages", "tools", "services":
+			view.SetupProgress = &lockedSetupProgress{Phase: p.Phase, Received: p.Received, Total: p.Total}
+		}
+	}
+	return view
 }
 
 func agentRedact(data string) string {

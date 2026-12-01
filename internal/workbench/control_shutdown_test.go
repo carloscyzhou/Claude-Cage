@@ -17,6 +17,11 @@ import (
 func TestServeShutdownHandoff(t *testing.T) {
 	const helperConfig = "CAGE_TEST_SHUTDOWN_CONFIG"
 	if configPath := os.Getenv(helperConfig); configPath != "" {
+		if session := os.Getenv("CAGE_TEST_DESKTOP_SESSION"); session != "" {
+			prev := desktopSessionID
+			desktopSessionID = func() string { return session }
+			defer func() { desktopSessionID = prev }()
+		}
 		if err := Serve(configPath); err != nil {
 			t.Fatal(err)
 		}
@@ -26,7 +31,7 @@ func TestServeShutdownHandoff(t *testing.T) {
 		name, saved                  string
 		timezone, language, balanced bool
 	}{
-		{"fresh profile", "", true, true, true},
+		{"fresh profile", "", true, true, false},
 		{"legacy missing fields", `{"keyboard":"native"}`, true, false, false},
 		{"saved manual choice", `{"auto_timezone":false,"auto_language":false}`, false, false, false},
 		{"saved automatic choice", `{"auto_timezone":true,"auto_language":true}`, true, true, false},

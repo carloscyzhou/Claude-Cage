@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/hostbridge"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/sylvinus/agent-vm/internal/hostbridge"
 )
 
 // The test binary doubles as a plugin program: with TEST_PLUGIN_SERVE set it
@@ -40,6 +40,9 @@ func TestMain(m *testing.M) {
 		_ = server.Run(context.Background(), &mcp.StdioTransport{})
 		return
 	}
+	// No Mihomo is installed beside the test binary; proxy tests replace the
+	// core itself and only assert the missing-core path explicitly.
+	proxyCorePath = func() (string, error) { return "mihomo", nil }
 	os.Exit(m.Run())
 }
 
